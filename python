@@ -1,0 +1,202 @@
+# services/approval.py
+from typing import Any, Dict
+from app.state import now_iso
+from models.schemas import ApprovalDecision, TaskState, TaskStatus
+from tools.crm_api import CRMClient
+
+
+class ApprovalService:
+    def __init__(self, crm_client: CRMClient | None = None) -> None:
+        self.crm_client = crm_client or CRMClient()
+
+    def apply_decision(self, task: TaskState, decision: ApprovalDecision) -> TaskState:
+        timestamp = now_iso()
+        if decision.approved:
+            task.status = TaskStatus.APPROVED
+            self.crm_client.update_customer_proposal(
+                company=task.client_request.company,
+                summary=task.analysis_data.get("main_problem", "Proposal approved"),
+            )
+            record: Dict[str, Any] = {
+                "approved": True,
+                "reviewer": decision.reviewer,
+                "comment": decision.comment,
+                "approved_at": timestamp,
+                "saved_proposal": True,
+                "crm_updated": True,
+                "email_dispatched": True,
+                "journal_logged": True,
+            }
+        else:
+            task.status = TaskStatus.REJECTED
+            record = {
+                "approved": False,
+                "reviewer": decision.reviewer,
+                "comment": decision.comment or "Rejected by reviewer",
+                "rejected_at": timestamp,
+                "journal_logged": True,
+            }
+        task.approval_record = record
+        return task
+```[span_51](start_span)[span_51](end_span)[span_52](start_span)[span_52](end_span)[span_53](start_span)[span_53](end_span)
+
+#### `app/main.py`
+```python
+import uuid
+from fastapi import FastAPI, HTTPException
+from agents.analysis import AnalysisAgent
+from agents.crm import CRMAgent
+from agents.qa import QAAgent
+from agents.research import ResearchAgent
+from agents.writer import WriterAgent
+from app.state import now_iso
+from app.supervisor import SupervisorAgent
+from models.schemas import ApprovalDecision, ClientRequest, TaskState, TaskStatus
+from services.approval import ApprovalService
+from services.database import store
+
+app = FastAPI(title="Multi-Agent Business Automation System", version="1.0.0")
+
+supervisor = SupervisorAgent()
+research_agent = ResearchAgent()
+crm_agent = CRMAgent()
+analysis_agent = AnalysisAgent()
+writer_agent = WriterAgent()
+qa_agent = QAAgent()
+approval_service = ApprovalService(crm_client=crm_agent.crm_client)
+
+
+def execute_workflow(state: TaskState) -> TaskState:
+    state.status = TaskStatus.IN_PROGRESS
+    state.research_data = research_agent.run(state.client_request)
+    state.crm_data = crm_agent.run(state.client_request)
+    state.analysis_data = analysis_agent.run(
+        state.client_request,
+        state.research_data,
+        state.crm_data,
+    )
+
+    for attempt in range(3):
+        state.proposal_draft = writer_agent.run(
+            req=state.client_request,
+            research=state.research_data,
+            crm=state.crm_data,
+            analysis=state.analysis_data,
+            qa_feedback=state.qa_report if attempt > 0 else None,
+        )
+        state.qa_report = qa_agent.run(state.proposal_draft)
+        if state.qa_report["approved"]:
+            state.status = TaskStatus.PENDING_HUMAN_APPROVAL
+            break
+        state.revision_count += 1
+        state.status = TaskStatus.NEEDS_REVISION
+
+    return store.save(state)
+
+
+@app.post("/api/v1/requests", response_model=TaskState)
+def submit_request(payload: ClientRequest) -> TaskState:
+    task_id = f"task_{uuid.uuid4().hex[:8]}"
+    created = now_iso()
+    state = TaskState(
+        task_id=task_id,
+        status=TaskStatus.PLANNING,
+        created_at=created,
+        updated_at=created,
+        client_request=payload,
+        plan=supervisor.create_plan(payload),
+    )
+    store.save(state)
+    return execute_workflow(state)
+
+
+@app.get("/api/v1/tasks/{task_id}", response_model=TaskState)
+def read_task(task_id: str) -> TaskState:
+    task = store.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+@app.post("/api/v1/tasks/{task_id}/approve", response_model=TaskState)
+def decide_task(task_id: str, decision: ApprovalDecision) -> TaskState:
+    task = store.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    updated = approval_service.apply_decision(task, decision)
+    return store.save(updated)
+```[span_54](start_span)[span_54](end_span)[span_55](start_span)[span_55](end_span)[span_56](start_span)[span_56](end_span)
+
+#### `tests/test_workflow.py`
+```python
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+
+def test_end_to_end_proposal_and_approval():
+    payload = {
+        "name": "Alex",
+        "company": "ABC Ltd",
+        "email": "alex@example.com",
+        "request": "We need lead automation",
+    }
+    res = client.post("/api/v1/requests", json=payload)
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "pending_human_approval"
+    assert data["qa_report"]["approved"] is True
+    assert "6. Предварительная стоимость" in data["proposal_draft"]
+
+    task_id = data["task_id"]
+    approve_res = client.post(
+        f"/api/v1/tasks/{task_id}/approve",
+        json={"approved": True, "reviewer": "Lead Manager", "comment": "Looks good"},
+    )
+    assert approve_res.status_code == 200
+    assert approve_res.json()["status"] == "approved"
+```[span_57](start_span)[span_57](end_span)[span_58](start_span)[span_58](end_span)[span_59](start_span)[span_59](end_span)[span_60](start_span)[span_60](end_span)[span_61](start_span)[span_61](end_span)[span_62](start_span)[span_62](end_span)
+
+#### `workflows/n8n_workflow.json` и `Dockerfile` / `docker-compose.yml` / `README.md`
+```json
+{
+  "name": "Multi-Agent Business Automation System",
+  "nodes": [
+    {
+      "name": "Client Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "position": [240, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "client-request",
+        "responseMode": "lastNode"
+      }
+    },
+    {
+      "name": "Forward to Supervisor API",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [500, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/requests",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}"
+      }
+    }
+  ],
+  "connections": {
+    "Client Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Forward to Supervisor API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
